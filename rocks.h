@@ -2,9 +2,10 @@
 //
 //Everything about the rocks lives here: their shape, how many there are and
 //where (rock_mode, rocks.csv or n_rocks), the geometry, and the hooks sph.cpp calls:
-//  setup_rocks(dim, steps_per_frame, r0) in initialize(): builds the rocks, writes rocks.txt
+//  setup_rocks(dim, zheight, steps_per_frame, range) in initialize(): builds the rocks, writes rocks.txt
 //  rock_grow(ts)                     in main():          the growth ramp at the start of a run
 //  rock_force(r, r0, D, f, nearby)   in forces():        wall-style repulsion from the nearby rocks
+//  for_each_rock_face(r, nearby, fn) in forces():        the nearest face of each nearby rock (no-slip drag)
 //  rock_clamp(r, v, nearby)          in use_boundaries(): dissipative safety net, like the walls
 //
 //The box (periodic_x, min_image_x, wrap_x, wall_repulsion) comes from
@@ -49,15 +50,21 @@
 //                         orientation (seeded by rock_seed, so a run is
 //                         reproducible), none overlapping another rock or
 //                         a wall. See the rock_random_* settings.
+//               bed    -> a packed bed of touching, partly merged grains (like
+//                         a cemented sandstone) filling the whole box, floor
+//                         to ceiling, built until its porosity reaches
+//                         bed_porosity. sph.cpp sizes the box so the fluid
+//                         fills the pores. See the bed_* settings.
 //               none   -> no rocks.
 //The final geometry is written to rocks.txt at startup; render_pyvista.py draws
 //the rocks from that file.
 enum class RockMode {
   none,
   file,
-  random
+  random,
+  bed
 };
-const RockMode rock_mode = RockMode::file;
+const RockMode rock_mode = RockMode::bed;
 const char rock_file[] = "rocks.csv"; //file mode, read from the current directory like 000.data
 const int n_rocks = 8; //random mode only
 
@@ -70,6 +77,8 @@ inline const char *rock_mode_name(RockMode m) {
     return "file";
   case RockMode::random:
     return "random";
+  case RockMode::bed:
+    return "bed";
   }
   return "?";
 }
@@ -78,17 +87,40 @@ const char rock_shape_file[] = "rock_shape.csv"; //template shape, read from the
 std::vector<std::array<double, 4>> rock_faces; //{nx, ny, nz, d} per face, filled by load_rock_shape()
 
 //random mode settings
-const unsigned int rock_seed = 1;
+const unsigned int rock_seed = 8; //8 gives the most even bed porosity profile of seeds 1-8
 const double rock_random_size[2] = {0.4, 0.8}; //size factor range
 const double rock_random_z[2] = {0.0, 0.63}; //range for the rock centres' z (the pool is 0.63 deep)
 //minimum clearance between two rocks, and between a rock and a wall. Keep it
 //to a few particle spacings (s ~ 0.045 m), or the fluid cannot get through.
 const double rock_min_gap = 0.10;
 
-//000.data has fluid where the rocks sit. The rocks therefore grow from a point
-//to full size over these steps, so they push the fluid aside gently instead of
-//crushing every overlapping particle onto their surfaces at step 0.
-const int rock_ramp_steps = 5000;
+//bed mode settings. The grains are placed at random (rock_seed), one at a
+//time, and each is kept only if
+//  - its inscribed sphere does not overlap another grain's: grains may merge
+//    a little (cemented contacts) but not pile into one lump;
+//  - towards every other grain, and towards the y walls, the floor and the
+//    ceiling, it
+//    either touches/overlaps or leaves at least bed_min_gap. A throat
+//    narrower than that holds less than about 3 particle layers: the fluid
+//    could not flow through it, only get stuck in it.
+//Placement stops once the porosity of the bed (the whole box) is down to
+//bed_porosity, or after bed_max_tries grains.
+//Real reservoir rock is ~0.10-0.35. Lower than ~0.35 is hard to reach with
+//random placement, and every pore must still be a few particles wide.
+const double bed_porosity = 0.35;
+const double bed_size[2] = {1.0, 1.6}; //grain size factor range, 0.35-0.56 m across. Smaller grains jam the placement above 0.5 porosity
+const double bed_min_gap = 0.12; //m, ~3.5 petroleum particle spacings (s ~ 0.036 m)
+const int bed_max_tries = 300000;
+const double bed_core = 0.6; //how close two grains' centres may come, in units of the sum of their inscribed radii
+const int bed_snaps = 3; //how many times a grain may slide into contact before it is rejected
+const double bed_grid = 0.02; //m, spacing of the points that measure the porosity
+
+//000.data used to have fluid where the rocks sit, so the rocks grow from a
+//point to full size over these steps and push the fluid aside gently instead
+//of crushing every overlapping particle onto their surfaces at step 0. The bed
+//is built with its fluid already in the pores, and a shrunk bed would let that
+//fluid fall into the gaps, so it starts at full size.
+const int rock_ramp_steps = (rock_mode == RockMode::bed) ? 0 : 5000;
 double rock_scale = 1.0; //0..1, set each step in main()
 
 //extra distance covered by each particle's list of nearby rocks (NearbyRocks).
@@ -102,7 +134,7 @@ struct Rock {
   std::vector<std::array<double, 3>> n;
   std::vector<double> d;
   double radius; //bounding radius about c, used to keep rocks apart
-  double reach; //bounding radius of the rock grown by the repulsion range r0: no force beyond it
+  double reach; //bounding radius of the rock grown by `range` (see setup_rocks): it acts on nothing beyond
 };
 std::vector<Rock> rocks; //filled by setup_rocks()
 
@@ -220,13 +252,11 @@ void load_rock_shape() {
   }
 }
 
-//Bounding radius about c of the rock with every face pushed out by offset:
-//the farthest corner, where three face planes meet inside all the others.
-//The shrunk rock of the growth ramp (d scaled by rock_scale <= 1) lies inside
-//the full-size one, because every d > 0, so this bounds it as well.
-inline double corner_radius(const Rock &R, double offset) {
+//Corners of rock R with every face pushed out by offset, relative to its
+//centre: the points where three face planes meet inside all the others.
+inline std::vector<std::array<double, 3>> rock_corners(const Rock &R, double offset) {
   const int nf = R.d.size();
-  double rmax = 0.0;
+  std::vector<std::array<double, 3>> corners;
   for(int a = 0; a < nf; a++)
     for(int b = a + 1; b < nf; b++)
       for(int e = b + 1; e < nf; e++) {
@@ -235,15 +265,26 @@ inline double corner_radius(const Rock &R, double offset) {
         double det = A[0] * (B[1] * E[2] - B[2] * E[1]) - A[1] * (B[0] * E[2] - B[2] * E[0]) + A[2] * (B[0] * E[1] - B[1] * E[0]);
         if(fabs(det) < 1e-9) continue;
         double da = R.d[a] + offset, db = R.d[b] + offset, de = R.d[e] + offset;
-        double x[3];
+        std::array<double, 3> x;
         x[0] = (da * (B[1] * E[2] - B[2] * E[1]) - A[1] * (db * E[2] - B[2] * de) + A[2] * (db * E[1] - B[1] * de)) / det;
         x[1] = (A[0] * (db * E[2] - B[2] * de) - da * (B[0] * E[2] - B[2] * E[0]) + A[2] * (B[0] * de - db * E[0])) / det;
         x[2] = (A[0] * (B[1] * de - db * E[1]) - A[1] * (B[0] * de - db * E[0]) + da * (B[0] * E[1] - B[1] * E[0])) / det;
         bool inside = true;
         for(int k = 0; k < nf && inside; k++)
           if(R.n[k][0] * x[0] + R.n[k][1] * x[1] + R.n[k][2] * x[2] > R.d[k] + offset + 1e-9) inside = false;
-        if(inside) rmax = std::max(rmax, sqrt(x[0] * x[0] + x[1] * x[1] + x[2] * x[2]));
+        if(inside) corners.push_back(x);
       }
+  return corners;
+}
+
+//Bounding radius about c of the rock with every face pushed out by offset:
+//its farthest corner.
+//The shrunk rock of the growth ramp (d scaled by rock_scale <= 1) lies inside
+//the full-size one, because every d > 0, so this bounds it as well.
+inline double corner_radius(const Rock &R, double offset) {
+  double rmax = 0.0;
+  for(const std::array<double, 3> &x : rock_corners(R, offset))
+    rmax = std::max(rmax, sqrt(x[0] * x[0] + x[1] * x[1] + x[2] * x[2]));
   return rmax;
 }
 
@@ -296,9 +337,163 @@ void random_rotation(std::mt19937 &gen, double Q[3][3]) {
   memcpy(Q, M, sizeof(M));
 }
 
-//Fills `rocks` and writes rocks.txt. dim = box half-width in x and y;
+//Inscribed radius: a sphere this size about the centre lies inside the rock.
+inline double inner_radius(const Rock &R) {
+  return *std::min_element(R.d.begin(), R.d.end());
+}
+
+//Approximate clearance between rocks A and B, given their corners (relative to
+//their centres): the smallest rock_distance from a corner of one to the other,
+//negative when they overlap. It can only come out too small (rock_distance
+//underestimates near edges, and an edge-edge contact is only seen once a
+//corner gets there), which errs on the side of rejecting a grain.
+inline double rock_gap(const Rock &A, const std::vector<std::array<double, 3>> &corners_a,
+                       const Rock &B, const std::vector<std::array<double, 3>> &corners_b) {
+  double gap = 1e300, nr[3];
+  for(const std::array<double, 3> &x : corners_a) {
+    double p[3] = {A.c[0] + x[0], A.c[1] + x[1], A.c[2] + x[2]};
+    gap = std::min(gap, rock_distance(B, p, nr));
+  }
+  for(const std::array<double, 3> &x : corners_b) {
+    double p[3] = {B.c[0] + x[0], B.c[1] + x[1], B.c[2] + x[2]};
+    gap = std::min(gap, rock_distance(A, p, nr));
+  }
+  return gap;
+}
+
+//Points on a regular grid over the bed (the box from the floor to z = top),
+//marked solid as grains are added, so the porosity is known at every step.
+struct BedGrid {
+  int nx, ny, nz;
+  double dim, gx, gy, gz;
+  std::vector<char> solid;
+  long n_solid = 0;
+  BedGrid(double dim_, double top) : dim(dim_) {
+    nx = ny = (int)ceil(2.0 * dim / bed_grid);
+    nz = (int)ceil(top / bed_grid);
+    gx = gy = 2.0 * dim / nx;
+    gz = top / nz;
+    solid.assign((size_t)nx * ny * nz, 0);
+  }
+  double porosity() const { return 1.0 - (double)n_solid / solid.size(); }
+  void add(const Rock &R) {
+    double nr[3];
+    int x0 = (int)floor((R.c[0] - R.radius + dim) / gx), x1 = (int)floor((R.c[0] + R.radius + dim) / gx);
+    int y0 = std::max(0, (int)floor((R.c[1] - R.radius + dim) / gy)), y1 = std::min(ny - 1, (int)floor((R.c[1] + R.radius + dim) / gy));
+    int z0 = std::max(0, (int)floor((R.c[2] - R.radius) / gz)), z1 = std::min(nz - 1, (int)floor((R.c[2] + R.radius) / gz));
+    if(!periodic_x) {
+      x0 = std::max(0, x0);
+      x1 = std::min(nx - 1, x1);
+    }
+    for(int ixu = x0; ixu <= x1; ixu++) {
+      int ix = ((ixu % nx) + nx) % nx; //periodic x: wrap the index
+      for(int iy = y0; iy <= y1; iy++)
+        for(int iz = z0; iz <= z1; iz++) {
+          size_t k = ix + (size_t)nx * (iy + (size_t)ny * iz);
+          if(solid[k]) continue;
+          double p[3] = {-dim + (ix + 0.5) * gx, -dim + (iy + 0.5) * gy, (iz + 0.5) * gz};
+          if(rock_distance(R, p, nr) < 0.0) {
+            solid[k] = 1;
+            n_solid++;
+          }
+        }
+    }
+  }
+};
+
+double bed_porosity_built = 1.0; //porosity of the bed actually built, set by build_bed()
+double bed_pore_volume = 0.0; //its pore volume in m^3, set by build_bed()
+
+//RockMode::bed, filling the box from the floor to the ceiling at z = top: see
+//the bed_* settings
+void build_bed(double dim, double top) {
+  std::mt19937 gen(rock_seed); //own generator: does not shift init_rng in sph.cpp
+  std::uniform_real_distribution<double> u(0.0, 1.0);
+  BedGrid grid(dim, top);
+  std::vector<std::vector<std::array<double, 3>>> corners; //per grain, relative to its centre
+  int tries = 0;
+  while(grid.porosity() > bed_porosity && tries < bed_max_tries) {
+    tries++;
+    double Q[3][3];
+    random_rotation(gen, Q);
+    double size = bed_size[0] + u(gen) * (bed_size[1] - bed_size[0]);
+    double c[3] = {0.0, 0.0, 0.0};
+    Rock R = make_rock(c, size, Q);
+    double rin = inner_radius(R);
+    R.c[0] = -dim + u(gen) * 2.0 * dim;
+    R.c[1] = -dim + u(gen) * 2.0 * dim;
+    //z kept rin/2 off the floor and the ceiling: grains centred closer are
+    //mostly cut away by the wall and pile up into a solid layer along it
+    //(porosity ~0.15 there). The bed is only a few grains high, so the walls
+    //still order the grains into rough layers.
+    R.c[2] = 0.5 * rin + u(gen) * (top - rin);
+    std::vector<std::array<double, 3>> cr = rock_corners(R, 0.0);
+    //Check the grain; if all it does wrong is leave a narrow throat to one
+    //other grain, slide it along the line between their centres until they
+    //touch, and check again. Without this most grains are rejected and the
+    //placement jams at a porosity of ~0.5.
+    bool ok = false;
+    for(int snap = 0; snap <= bed_snaps; snap++) {
+      //walls: cut by the wall (a corner beyond it) or at least bed_min_gap away
+      double wall_gap[4] = {1e300, 1e300, 1e300, 1e300}; //-y/+y, floor, ceiling, -x/+x
+      for(const std::array<double, 3> &x : cr) {
+        wall_gap[0] = std::min({wall_gap[0], R.c[1] + x[1] + dim, dim - R.c[1] - x[1]});
+        wall_gap[1] = std::min(wall_gap[1], R.c[2] + x[2]);
+        wall_gap[2] = std::min(wall_gap[2], top - R.c[2] - x[2]);
+        wall_gap[3] = std::min({wall_gap[3], R.c[0] + x[0] + dim, dim - R.c[0] - x[0]});
+      }
+      bool bad = R.c[2] < 0.0 || R.c[2] > top || R.c[1] < -dim || R.c[1] > dim;
+      for(int w = 0; w < (periodic_x ? 3 : 4) && !bad; w++)
+        if(wall_gap[w] > 0.0 && wall_gap[w] < bed_min_gap) bad = true;
+      int n_narrow = 0, narrow = -1;
+      double narrow_gap = 0.0;
+      for(size_t j = 0; j < rocks.size() && !bad; j++) {
+        double dx = min_image_x(R.c[0] - rocks[j].c[0]), dy = R.c[1] - rocks[j].c[1], dz = R.c[2] - rocks[j].c[2];
+        double dist = sqrt(dx * dx + dy * dy + dz * dz);
+        if(dist >= R.radius + rocks[j].radius + bed_min_gap) continue; //far apart: fine
+        if(dist < bed_core * (rin + inner_radius(rocks[j])))
+          bad = true; //merged too far
+        else {
+          double gap = rock_gap(R, cr, rocks[j], corners[j]);
+          if(gap > 0.0 && gap < bed_min_gap) { //a throat the fluid cannot pass
+            n_narrow++;
+            narrow = j;
+            narrow_gap = gap;
+          }
+        }
+      }
+      if(bad) break;
+      if(n_narrow == 0) {
+        ok = true;
+        break;
+      }
+      if(n_narrow > 1 || snap == bed_snaps) break;
+      //slide towards grain `narrow` by the gap plus a little, so they overlap slightly
+      double dx = min_image_x(rocks[narrow].c[0] - R.c[0]), dy = rocks[narrow].c[1] - R.c[1], dz = rocks[narrow].c[2] - R.c[2];
+      double dist = sqrt(dx * dx + dy * dy + dz * dz), step = (narrow_gap + 0.01) / dist;
+      R.c[0] = wrap_x(R.c[0] + step * dx);
+      R.c[1] += step * dy;
+      R.c[2] += step * dz;
+    }
+    if(!ok) continue;
+    rocks.push_back(R);
+    corners.push_back(cr);
+    grid.add(R);
+  }
+  bed_porosity_built = grid.porosity();
+  bed_pore_volume = bed_porosity_built * 4.0 * dim * dim * top;
+  std::cout << "bed: " << rocks.size() << " grains after " << tries << " tries, porosity "
+            << bed_porosity_built << " (target " << bed_porosity << ")" << std::endl;
+  if(bed_porosity_built > bed_porosity + 0.01)
+    std::cout << "  warning: the target porosity was not reached, so the pores have room for more fluid than there is. "
+              << "Raise bed_max_tries, lower bed_min_gap or widen bed_size." << std::endl;
+}
+
+//Fills `rocks` and writes rocks.txt. dim = box half-width in x and y,
+//zheight = the ceiling; range = how far from its faces a rock acts on the
+//fluid (the repulsion range, or the smoothing length for the no-slip drag);
 //steps_per_frame is only recorded in rocks.txt, for render_pyvista.py.
-void setup_rocks(double dim, int steps_per_frame, double r0) {
+void setup_rocks(double dim, double zheight, int steps_per_frame, double range) {
   rocks.clear();
   if(rock_mode != RockMode::none) load_rock_shape();
   if(rock_mode == RockMode::file) {
@@ -370,8 +565,10 @@ void setup_rocks(double dim, int steps_per_frame, double r0) {
       }
       if(clear) rocks.push_back(R);
     }
+  } else if(rock_mode == RockMode::bed) {
+    build_bed(dim, zheight);
   } //RockMode::none: nothing to build
-  for(size_t i = 0; i < rocks.size(); i++) rocks[i].reach = corner_radius(rocks[i], r0);
+  for(size_t i = 0; i < rocks.size(); i++) rocks[i].reach = corner_radius(rocks[i], range);
 
   //rocks.txt: what render_pyvista.py draws. Not *.dat, so the frame globs
   //(and `make fresh`) leave it alone.
@@ -382,6 +579,8 @@ void setup_rocks(double dim, int steps_per_frame, double r0) {
   f << std::setprecision(10);
   f << "ramp_steps " << rock_ramp_steps << std::endl;
   f << "steps_per_frame " << steps_per_frame << std::endl;
+  f << "box_dim " << dim << std::endl; //box half-width and ceiling, for render_pyvista.py
+  f << "box_zheight " << zheight << std::endl;
   for(size_t i = 0; i < rocks.size(); i++) {
     f << "rock " << rocks[i].c[0] << " " << rocks[i].c[1] << " " << rocks[i].c[2] << std::endl;
     for(size_t k = 0; k < rocks[i].d.size(); k++)
@@ -421,13 +620,36 @@ inline void rock_force(const double r[3], double r0, double D, double f[3], Near
   refresh_nearby_rocks(nearby, r);
   for(size_t n = 0; n < nearby.ids.size(); n++) {
     int ir = nearby.ids[n];
-    if(!rock_within(rocks[ir], r, rocks[ir].reach)) continue; //farther than r0 from every face: no force
+    if(!rock_within(rocks[ir], r, rocks[ir].reach)) continue; //farther than range (>= r0) from every face: no force
     double nr[3];
     double frock = wall_repulsion(rock_distance(rocks[ir], r, nr), r0, D);
     f[0] += frock * nr[0];
     f[1] += frock * nr[1];
     f[2] += frock * nr[2];
   }
+}
+
+//Calls fn(d, n) for each rock that may be within `range` (setup_rocks) of r,
+//with d the distance to its surface (negative inside) and n the outward unit
+//normal of the nearest face. d can be larger than range: the caller decides.
+template <class Fn>
+inline void for_each_rock_face(const double r[3], NearbyRocks &nearby, Fn fn) {
+  refresh_nearby_rocks(nearby, r);
+  for(size_t k = 0; k < nearby.ids.size(); k++) {
+    const Rock &R = rocks[nearby.ids[k]];
+    if(!rock_within(R, r, R.reach)) continue;
+    double nr[3];
+    double d = rock_distance(R, r, nr);
+    fn(d, (const double *)nr);
+  }
+}
+
+//Whether r is inside a rock or closer than clear to one (for placing particles)
+inline bool near_any_rock(const double r[3], double clear) {
+  double nr[3];
+  for(const Rock &R : rocks)
+    if(rock_within(R, r, R.radius + clear) && rock_distance(R, r, nr) < clear) return true;
+  return false;
 }
 
 //Same safety net as the walls: put a particle that got inside rock R back onto
@@ -450,15 +672,21 @@ inline void rock_clamp(double r[3], double v[3], NearbyRocks &nearby) {
   refresh_nearby_rocks(nearby, r);
   for(size_t n = 0; n < nearby.ids.size(); n++) {
     if(!clamp_to_rock(rocks[nearby.ids[n]], r, v)) continue;
-    //the push can be large enough to leave the list's range: check the rest directly
-    for(size_t ir = nearby.ids[n] + 1; ir < rocks.size(); ir++) clamp_to_rock(rocks[ir], r, v);
+    //the push can be large enough to leave the list's range, and where grains
+    //overlap (RockMode::bed) it can land inside a rock already checked: go
+    //over all of them again, a few times for a crevice between merged grains
+    for(int pass = 0; pass < 3; pass++) {
+      bool moved = false;
+      for(size_t ir = 0; ir < rocks.size(); ir++) moved |= clamp_to_rock(rocks[ir], r, v);
+      if(!moved) break;
+    }
     return;
   }
 }
 
 //growth ramp: rock size goes 0 -> 1 over the first rock_ramp_steps steps
 inline void rock_grow(int ts) {
-  rock_scale = (ts < rock_ramp_steps) ? (double)ts / rock_ramp_steps : 1.0;
+  rock_scale = (ts < rock_ramp_steps) ? (double)ts / std::max(rock_ramp_steps, 1) : 1.0; //max: no warning when the ramp is 0
 }
 
 #endif

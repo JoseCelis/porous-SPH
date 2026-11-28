@@ -18,7 +18,7 @@ using namespace std;
 
 /*******time parameteres******/
 //dt set by CFL: dt <= 0.4*h/cvel, h_water~0.0736, cvel=80 -> dt<=0.00037
-const int n_steps = 40000; //number of time steps
+const int n_steps = 100000; //number of time steps
 const double dt = 0.00005; //0.0003
 const int frame_every = 1000; //write a frame (NNN.dat) every this many steps
 //reorder the particles in memory by grid cell every this many steps (see
@@ -34,7 +34,12 @@ const int cvel_ramp_steps = 3000;
 
 /*****water fluid paramenters******/
 const double rho_water = 998.29; // kg/m^3
-const int n_water = 100; //number of particles
+//n_water = 0 runs without water: everything below handles a phase with no
+//particles. 000.data can keep its water rows; they are skipped (see
+//initial_cond). vol_water still counts in vol_total, so the box, the rock bed
+//and 000.data stay the same whether water is on or off; set vol_water = 0 as
+//well to size the box for petroleum alone (that needs a new 000.data).
+const int n_water = 0; //number of particles (was 100)
 const double vol_water = 0.01; //m^3
 //Monaghan stiffness rule: cvel >= 10*Vmax; Vmax~6.8 m/s from the drop impact -> cvel>=68
 const double cvel_water = 80.0; //speed of sound of the fluid
@@ -88,7 +93,7 @@ const double kernel_vol_const = 5.1063;
 
 /******Random initial conditions******/
 //One generator for every random draw in the set-up: the cube jitter, the
-//layered positions, and the random phase in set_params() when phases != 1.
+//layered positions.
 //The seed is fixed, so a run is reproducible. The file start draws nothing.
 //rocks.h has its own generator (rock_seed), so the two never shift each other.
 const unsigned int init_seed = 0;
@@ -162,8 +167,27 @@ vector<Offset> drop_offsets() {
 
 const int n_drop = (int)drop_offsets().size();
 
-const int N = n_water + n_petroleum + n_drop;
+const int n_initial = n_water + n_petroleum + n_drop; //particles at the start
+//particles in the simulation now: n_initial at the start, fewer once the well
+//(see produce()) has taken some out. They are always body[0 .. N-1].
+int N = n_initial;
 const double vol_total = vol_water + vol_petroleum;
+
+/******Production well******/
+//A vertical well at the bottom of the reservoir. Its open (perforated) section
+//is a cylinder of radius well_radius around the vertical line through
+//(well_x, well_y), from the floor up to well_top. A particle that flows into it
+//is produced: taken out of the simulation and counted (produce()). Nothing
+//pumps: the petroleum drains into the well under gravity, pushed through the
+//pores by the weight of the fluid above (gravity drainage). The open section
+//sits in the pores at the bottom centre of the bed, which is ~70% fluid there.
+//The radius is ~3 particle spacings, the least that resolves an opening.
+const bool use_well = true;
+const double well_x = 0.0, well_y = 0.0; //m, the well's axis
+const double well_radius = 0.10; //m
+const double well_top = 0.30; //m above the floor
+int n_produced[3] = {0, 0, 0}; //by phase (1 water, 2 petroleum)
+double vol_produced[3] = {0.0, 0.0, 0.0}; //m^3 at rest density, by phase
 
 /******Per-thread sums for the pair loops******/
 //A pair (i, j) is stored once, on i, and its loop also has to add the reaction
@@ -174,7 +198,7 @@ const double vol_total = vol_water + vol_petroleum;
 //The pair loops use schedule(static), so for a given number of threads the
 //result is the same on every run. With one thread the sums run in exactly the
 //order of a serial loop.
-const size_t thread_sums_stride = (size_t)3 * N;
+const size_t thread_sums_stride = (size_t)3 * n_initial; //room for every particle there ever is
 vector<double> thread_sums(omp_get_max_threads() * thread_sums_stride);
 int n_sum_threads = 1; //threads of the last pair loop
 
@@ -191,24 +215,98 @@ inline double thread_sum(size_t k) {
   return s;
 }
 //smoothing length of n particles filling volume vol (see the note on kernel_vol_const)
+//0 for a phase with no particles
 inline double smoothing_length(double vol, int n) {
+  if(n <= 0) return 0.0;
   return cbrt(315 * vol * kernel_vol_const / (64 * M_PI * n));
 }
-const double h_water_ref = smoothing_length(vol_water, n_water); //water smoothing length, reused as a lengthscale outside the Particle class
-const double s_water = cbrt(vol_water / n_water); //rest spacing of the water particles
-const double box_dim = cbrt(vol_total / 4.0); //box half-width, sized so that (2*box_dim)*(2*box_dim)*box_dim == vol_total
+const double h_water_ref = smoothing_length(vol_water, n_water); //per-phase smoothing lengths, for use outside the Particle class
+const double h_petroleum_ref = smoothing_length(vol_petroleum, n_petroleum);
+//the larger smoothing length of the phases present: the lengthscale of the
+//boundary forces (water's, as long as there is water)
+const double h_max_ref = max(h_water_ref, h_petroleum_ref);
+//Box half-width. The box is (2*box_dim) x (2*box_dim) x (ceiling at 2*box_dim).
+//Without a rock bed the fluid fills its lower half. With RockMode::bed the bed
+//fills the whole box and the fluid fills its pores. The pores are made
+//bed_headroom larger than the fluid's own volume, because the wall force keeps
+//the particles about half a spacing off every rock face, and with this much
+//rock surface that layer takes ~20% of the pore volume. 0.28 is about the least at
+//which fill_lattice() fits all the particles into the pores; the rest stays
+//as a little free space at the top, so the ceiling never has to hold the
+//fluid's whole pressure, which its repulsion is not built for.
+const double bed_headroom = 0.28; //fraction of the fluid volume
+const double box_dim = (rock_mode == RockMode::bed) ? cbrt(vol_total * (1.0 + bed_headroom) / (8.0 * bed_porosity))
+                                                    : cbrt(vol_total / 4.0);
 
 /******Boundary repulsion parameters******/
 //Smooth push-back as a particle nears a wall. Range is HALF a smoothing length,
 //i.e. about one particle spacing: at a full h (two spacings) the wall holds the
 //near-wall layers ~1.5 spacings clear of the floor, which opens a gap and lifts
 //the whole column. D must still be large enough to carry the hydrostatic load
-//of the column: rho*g*depth spread over one particle's footprint s^2 needs
-//~140 m/s^2 for a 0.63 m pool, and D = 500 puts the bottom layer's standoff at
-//about half a spacing. Fast particles that beat it are caught by the
-//(dissipative) clamp in use_boundaries().
-const double boundary_r0 = 0.5 * h_water_ref;
-const double boundary_D = 500.0; //wall_repulsion() itself is in geometry.h, with periodic_x
+//of the column: rho*g*depth spread over one particle's footprint s^2, i.e.
+//g*depth/s, needs ~140 m/s^2 for a 0.63 m pool and ~540 m/s^2 for the ~2 m
+//rock bed. D = 1000 keeps the bed's bottom layer about 0.3*r0 off the floor.
+//Fast particles that beat it are caught by the (dissipative) clamp in
+//use_boundaries().
+const double boundary_r0 = 0.5 * h_max_ref;
+const double boundary_D = 1000.0; //wall_repulsion() itself is in geometry.h, with periodic_x
+
+/******No-slip drag at the rock faces******/
+//Without it the rocks only push along their normals, so the fluid slides
+//freely along every face and the bed barely resists flow. Real rock holds the
+//fluid next to it still (no-slip), and that drag along the pore walls is what
+//makes flow through rock slow (Darcy's law, permeability).
+//The rock is treated as fluid at rest: particle i feels the same Morris
+//viscous pull as from its fluid neighbours (see the pair loop), from ghost
+//particles filling the rock at the rest number density. Their velocity is
+//extrapolated through the face as in Morris et al. (1997), v_ghost =
+//-(d_ghost/d_i) v_i, so the velocity reaches zero AT the face; the factor
+//beta = 1 + d_ghost/d_i on the relative velocity is capped at
+//no_slip_beta_max so a particle very close to the face does not stop
+//instantly. The sum over the ghosts is done once, as an integral over the
+//half-space behind the face (NoSlipTable). Only the velocity along the face is
+//dragged: the normal part is the repulsion's job.
+const bool rock_no_slip = true;
+const double no_slip_beta_max = 1.5; //Morris et al. (1997)
+
+//c(d) for one phase: the drag on a particle at distance d from a face is
+//a = -c(d) v_tangential / density^2 (after the loop's division by density).
+//  c(d) = 2 mu n K(d),  n = rest number density (n_phase/vol_phase),
+//  K(d) = sum over the ghosts of beta |dW/dr| / r
+//       = 2 pi integral_d^h beta(z) W(z) dz,
+//using that the ghosts at normal distance z from the particle form a disc
+//whose |dW/dr|/r integrates to 2 pi W(z). (The av_eps softening of the pair
+//term is left out.)
+struct NoSlipTable {
+  double h = 0.0;
+  vector<double> c; //at d = h*k/(size-1)
+  void build(double h_, double mu, double number_density) {
+    h = h_;
+    const int n_d = 256, n_z = 512; //table points, Simpson intervals
+    c.assign(n_d, 0.0);
+    for(int k = 0; k < n_d - 1; k++) { //c = 0 at d = h
+      double d = h * k / (n_d - 1);
+      double dz = (h - d) / n_z, K = 0.0;
+      for(int m = 0; m <= n_z; m++) {
+        double z = d + m * dz;
+        double beta = (d > 0.0) ? min(no_slip_beta_max, 1.0 + (z - d) / d) : no_slip_beta_max;
+        double w = (m == 0 || m == n_z) ? 1.0 : (m % 2 ? 4.0 : 2.0);
+        K += w * beta * kernel_cubic(h, z);
+      }
+      K *= 2.0 * M_PI * dz / 3.0;
+      c[k] = 2.0 * mu * number_density * K;
+    }
+  }
+  double operator()(double d) const {
+    if(d >= h) return 0.0;
+    if(d < 0.0) d = 0.0; //inside the rock until the clamp: as at the face
+    double x = d / h * (c.size() - 1);
+    size_t k = (size_t)x;
+    if(k >= c.size() - 1) return c.back();
+    return c[k] + (x - k) * (c[k + 1] - c[k]);
+  }
+};
+NoSlipTable no_slip[3]; //by phase (1 water, 2 petroleum), built in initialize()
 
 //caps a single surface-tension contribution's acceleration magnitude: the CSF
 //normal estimate is noisy at a sparsely-sampled free surface, and the kernel
@@ -273,7 +371,6 @@ public:
   double a[3];
   int id; //index at the start of the run; frames are written in this order
   NearbyRocks nearby_rocks;
-  void set_params(int phases);
   void set_phase(unsigned int ph);
   void set_density(double rho) { density = rho; };
   void ramp_cvel(double frac);
@@ -285,34 +382,16 @@ public:
   friend void write_frame(Particle *body, int count);
   friend void sort_by_cell(vector<Particle> &particles);
   friend void print_phases(Particle *body);
+  friend void fill_lattice(Particle *body, int first, int count, unsigned int ph);
+  friend void produce(vector<Particle> &particles);
 };
-
-void Particle::set_params(int phases) {
-  if(phases == 1) {
-    phase = 1;
-    h = smoothing_length(vol_total, N);
-    rho0 = rho_water;
-    mass = rho0 * vol_total / N;
-    mu = mu_water;
-    sigma = sigma_water;
-    threshold = threshold_water;
-    buoyancy = buoyancy_water;
-    cvel = cvel_water;
-    gamma = gamma_water;
-  } else {
-    if(uniform01() <= 0.5)
-      set_phase(1);
-    else
-      set_phase(2);
-  }
-}
 
 void Particle::set_phase(unsigned int ph) {
   if(ph == 1) {
     phase = 1;
     h = smoothing_length(vol_water, n_water);
     rho0 = rho_water;
-    mass = rho0 * vol_water / n_water;
+    mass = rho0 * vol_water / max(n_water, 1); //max: never called with n_water = 0, but avoids the division warning
     mu = mu_water;
     sigma = sigma_water;
     threshold = threshold_water;
@@ -323,7 +402,7 @@ void Particle::set_phase(unsigned int ph) {
     phase = 2;
     h = smoothing_length(vol_petroleum, n_petroleum);
     rho0 = rho_petroleum;
-    mass = rho0 * vol_petroleum / n_petroleum;
+    mass = rho0 * vol_petroleum / max(n_petroleum, 1);
     mu = mu_petroleum;
     sigma = sigma_petroleum;
     threshold = threshold_petroleum;
@@ -376,8 +455,10 @@ void Boundaries::set_boundaries(double dim, double zheight) {
 }
 
 //How the particles start (the argument of initialize() in main()):
-//  file    -> read the settled state in 000.data (n_water+n_petroleum rows), plus the drop
-//  cube    -> all N particles on a jittered lattice filling the box's lower half
+//  file    -> read the settled state in 000.data (at least n_water water and
+//             n_petroleum petroleum rows), plus the drop
+//  cube    -> water then petroleum on jittered lattices filling the box (and the
+//             pores of the rock bed) from the floor up
 //  layered -> petroleum at the bottom, water on top, at random positions
 enum class InitialState {
   file,
@@ -385,34 +466,62 @@ enum class InitialState {
   layered
 };
 
-void initial_cond(InitialState state, Particle *body, int phases) {
+//Puts particles first .. first+count-1 in phase ph on a simple-cubic lattice at
+//that phase's rest spacing s, layer by layer from the floor up, so they fill
+//the pore space. It skips the sites in a rock or within s/2 of one (the
+//standoff the wall force keeps), and the sites closer than half a spacing of
+//each to a particle already placed (0 .. first-1), so a second phase fills
+//in around the first instead of starting above it.
+//A lattice, not uniform random: random placement puts many pairs at
+//near-zero separation, where the pressure gradient is largest, and the run
+//starts by exploding. The lattice starts every particle at rest density; the
+//small jitter breaks the lattice symmetry so it does not behave like a crystal.
+//The top layer is partial, which is the free surface.
+void fill_lattice(Particle *body, int first, int count, unsigned int ph) {
+  if(count == 0) return; //phase not present
+  //dim must match the box set by set_boundaries so particles are placed
+  //inside the actual domain instead of outside its walls
+  const double dim = box_dim;
+  const double s = cbrt((ph == 1 ? vol_water : vol_petroleum) / count); //count is the phase's particle count
+  const double jit = 0.05 * s;
+  const int nx = (int)(2.0 * dim / s);
+  int i = first;
+  for(double z = 0.5 * s; i < first + count; z += s) {
+    if(z > 2.0 * dim) {
+      cerr << "fill_lattice: the box is full after " << i << " of " << n_initial << " particles" << endl;
+      exit(1);
+    }
+    for(int iy = 0; iy < nx && i < first + count; iy++)
+      for(int ix = 0; ix < nx && i < first + count; ix++) {
+        double p[3] = {-dim + (ix + 0.5) * s, -dim + (iy + 0.5) * s, z};
+        if(near_any_rock(p, 0.5 * s)) continue;
+        bool taken = false;
+        for(int k = 0; k < first && !taken; k++) {
+          double dx = min_image_x(p[0] - body[k].r[0]), dy = p[1] - body[k].r[1], dz = p[2] - body[k].r[2];
+          double gap = 0.5 * (s + cbrt(body[k].mass / body[k].rho0)); //half of each one's spacing
+          taken = dx * dx + dy * dy + dz * dz < gap * gap;
+        }
+        if(taken) continue;
+        body[i].set_density(0.0);
+        body[i].set_phase(ph);
+        body[i].reinit();
+        for(int j = 0; j < 3; j++) body[i].r[j] = p[j] + jit * (2 * uniform01() - 1.0);
+        fill(body[i].v, body[i].v + 3, 0.0);
+        i++;
+      }
+  }
+}
+
+void initial_cond(InitialState state, Particle *body) {
 
   if(state == InitialState::cube) {
-    //dim must match the box set by set_boundaries so particles are placed
-    //inside the actual domain instead of outside its walls
-    const double dim = box_dim;
-    //Lattice, not uniform random. Random placement puts many pairs at
-    //near-zero separation, where the pressure gradient is largest:
-    //two nearly-coincident particles see a huge acceleration and the run starts by exploding
-    //and never recovers. The lattice starts every particle at exactly rest
-    //density; the small jitter breaks the lattice symmetry so it does not
-    //behave like a crystal. The top layer is partial, which is the free surface.
-    double spacing = cbrt(vol_total / N);
-    int nx = (int)(2.0 * dim / spacing);
-    int ny = nx;
-    double jit = 0.05 * spacing;
-    for(int i = 0; i < N; i++) {
-      body[i].set_density(0.0);
-      body[i].set_params(phases);
-      body[i].reinit();
-      int ix = i % nx;
-      int iy = (i / nx) % ny;
-      int iz = i / (nx * ny);
-      body[i].r[0] = -dim + (ix + 0.5) * spacing + jit * (2 * uniform01() - 1.0);
-      body[i].r[1] = -dim + (iy + 0.5) * spacing + jit * (2 * uniform01() - 1.0);
-      body[i].r[2] = (iz + 0.5) * spacing + jit * (2 * uniform01() - 1.0);
-      fill(body[i].v, body[i].v + 3, 0.0);
+    if(n_drop > 0) {
+      cerr << "initial_cond: the cube start places no drop; set drop_shape = DropShape::none" << endl;
+      exit(1);
     }
+    //water at the bottom (it is the denser phase), petroleum above it
+    fill_lattice(body, 0, n_water, 1);
+    fill_lattice(body, n_water, n_petroleum, 2);
   }
 
   if(state == InitialState::layered) {
@@ -452,10 +561,15 @@ void initial_cond(InitialState state, Particle *body, int phases) {
       cerr << "initial_cond: could not open 000.data" << endl;
       exit(1);
     }
-    int n_file = n_water + n_petroleum; //particles stored in the equilibrium file
+    //Rows are matched by phase: the first n_water water rows become particles
+    //0 .. n_water-1, the first n_petroleum petroleum rows the ones after. Rows
+    //beyond those counts are skipped, so a file with water still works with
+    //n_water = 0 (its water simply is not there).
+    const int n_want[3] = {0, n_water, n_petroleum};
+    int n_got[3] = {0, 0, 0}, n_skipped = 0, lineno = 0;
     string line;
-    int nread = 0;
-    while(nread < n_file && getline(file, line)) {
+    while(getline(file, line)) {
+      lineno++;
       for(size_t c = 0; c < line.size(); c++)
         if(line[c] == ',') line[c] = ' ';
       istringstream ss(line);
@@ -463,25 +577,33 @@ void initial_cond(InitialState state, Particle *body, int phases) {
       int phase_int;
       if(!(ss >> x >> y >> z >> vx >> vy >> vz >> phase_int)) continue; //skip blank/short lines
       if(phase_int != 1 && phase_int != 2) {
-        cerr << "initial_cond: 000.data line " << nread + 1 << ": phase is " << phase_int
+        cerr << "initial_cond: 000.data line " << lineno << ": phase is " << phase_int
              << ", expected 1 or 2" << endl;
         exit(1);
       }
-      body[nread].set_density(0.0);
-      body[nread].reinit();
-      body[nread].r[0] = x;
-      body[nread].r[1] = y;
-      body[nread].r[2] = z;
-      body[nread].v[0] = vx;
-      body[nread].v[1] = vy;
-      body[nread].v[2] = vz;
-      body[nread].set_phase((unsigned int)phase_int);
-      nread++;
+      if(n_got[phase_int] == n_want[phase_int]) { //this phase is full
+        n_skipped++;
+        continue;
+      }
+      int i = (phase_int == 1) ? n_got[1] : n_water + n_got[2];
+      body[i].set_density(0.0);
+      body[i].reinit();
+      body[i].r[0] = x;
+      body[i].r[1] = y;
+      body[i].r[2] = z;
+      body[i].v[0] = vx;
+      body[i].v[1] = vy;
+      body[i].v[2] = vz;
+      body[i].set_phase((unsigned int)phase_int);
+      n_got[phase_int]++;
     }
     file.close();
-    if(nread != n_file) {
-      cerr << "initial_cond: 000.data supplied " << nread << " particles, expected "
-           << n_file << " (columns must be x,y,z,vx,vy,vz,phase)" << endl;
+    if(n_skipped > 0)
+      cout << "000.data: skipped " << n_skipped << " rows beyond n_water/n_petroleum" << endl;
+    if(n_got[1] != n_water || n_got[2] != n_petroleum) {
+      cerr << "initial_cond: 000.data supplied " << n_got[1] << " water and " << n_got[2]
+           << " petroleum particles, expected " << n_water << " and " << n_petroleum
+           << " (columns must be x,y,z,vx,vy,vz,phase)" << endl;
       exit(1);
     }
 
@@ -491,7 +613,7 @@ void initial_cond(InitialState state, Particle *body, int phases) {
     //jittered -- the symmetry is the point, so the splash stays axisymmetric.
     vector<Offset> off = drop_offsets();
     for(size_t k = 0; k < off.size(); k++) {
-      int i = n_file + (int)k;
+      int i = n_water + n_petroleum + (int)k;
       body[i].set_density(0.0);
       body[i].reinit();
       fill(body[i].v, body[i].v + 3, 0.0);
@@ -889,6 +1011,19 @@ void forces(Particle *body, Boundaries &limit) {
       ai0 += frock[0] * body[i].density;
       ai1 += frock[1] * body[i].density;
       ai2 += frock[2] * body[i].density;
+      if(rock_no_slip) { //drag along the nearby rock faces, see NoSlipTable
+        const NoSlipTable &table = no_slip[body[i].phase];
+        const double *v = body[i].v;
+        const double rho = body[i].density;
+        for_each_rock_face(body[i].r, body[i].nearby_rocks, [&](double d, const double *n) {
+          double c = table(d) / rho;
+          if(c == 0.0) return;
+          double vn = v[0] * n[0] + v[1] * n[1] + v[2] * n[2];
+          ai0 -= c * (v[0] - vn * n[0]);
+          ai1 -= c * (v[1] - vn * n[1]);
+          ai2 -= c * (v[2] - vn * n[2]);
+        });
+      }
 
       sum[3 * i + 0] += ai0;
       sum[3 * i + 1] += ai1;
@@ -940,21 +1075,34 @@ void use_boundaries(Particle &body, Boundaries &limit) {
   rock_clamp(body.r, body.v, body.nearby_rocks); //same safety net for the rocks, see rocks.h
 }
 
-void initialize(Particle *body, Boundaries &limit, int phases, InitialState state) {
+void initialize(Particle *body, Boundaries &limit, InitialState state) {
   const double dim = box_dim;
   //Ceiling at 2*dim: the fluid occupies the lower half, so it has a real free
   //surface to relieve the inward push of the wall repulsion. At zheight==dim it
   //exactly fills the box and the boundary force can only compress it; at
-  //drop_z+0.5 it had 5.5x its own volume to spread into.
+  //drop_z+0.5 it had 5.5x its own volume to spread into. A rock bed fills the
+  //box up to the ceiling instead (see box_dim).
   double zheight = 2.0 * dim;
+  if(n_drop > 0 && (drop_phase == 1 ? n_water : n_petroleum) == 0) {
+    cerr << "initialize: the drop's phase has no particles (n_water or n_petroleum is 0), so it has no particle mass; change drop_phase" << endl;
+    exit(1);
+  }
+  if(rock_mode == RockMode::bed && n_drop > 0) {
+    cerr << "initialize: the rock bed fills the box up to the ceiling, so there is no room for a drop; set drop_shape = DropShape::none" << endl;
+    exit(1);
+  }
   if(state == InitialState::file && n_drop > 0) {
     //raise the ceiling clear of the drop: its own top, plus a few smoothing
     //lengths so the ceiling repulsion is not touching it at release
-    zheight = drop_z + drop_radius_cells * s_drop + 4.0 * h_water_ref;
+    zheight = drop_z + drop_radius_cells * s_drop + 4.0 * h_max_ref;
   }
   limit.set_boundaries(dim, zheight);
-  setup_rocks(dim, frame_every, boundary_r0); //after set_boundaries: needs box_Lx for the periodic distances
-  initial_cond(state, body, phases);
+  no_slip[1].build(h_water_ref, mu_water, n_water / vol_water);
+  no_slip[2].build(h_petroleum_ref, mu_petroleum, n_petroleum / vol_petroleum);
+  //the rocks act on particles up to the repulsion range, or a smoothing length for the drag
+  double rock_range = rock_no_slip ? max(boundary_r0, h_max_ref) : boundary_r0;
+  setup_rocks(dim, zheight, frame_every, rock_range); //after set_boundaries: needs box_Lx for the periodic distances
+  initial_cond(state, body);
 }
 
 void verlet(Particle *body, Boundaries &limit, double dt, unsigned int cycle) {
@@ -1026,8 +1174,37 @@ void print_phases(Particle *body) {
   }
   cout << "water:     " << count[1] << " particles, volume " << volume[1] << " m^3" << endl;
   cout << "petroleum: " << count[2] << " particles, volume " << volume[2] << " m^3" << endl;
+  if(rock_mode == RockMode::bed) {
+    cout << "bed pores: " << bed_pore_volume << " m^3 (porosity " << bed_porosity_built << "), fluid: " << volume[1] + volume[2] << " m^3" << endl;
+  }
   if(n_drop > 0)
     cout << "  (including the drop: " << n_drop << " " << (drop_phase == 1 ? "water" : "petroleum") << " particles)" << endl;
+}
+
+//The well (see use_well): removes every particle inside its open section and
+//counts it. The last particle takes the removed one's place, so body[0 .. N-1]
+//stays contiguous; the order is restored by the next sort_by_cell.
+void produce(vector<Particle> &particles) {
+  const double r2 = well_radius * well_radius;
+  for(int k = 0; k < N;) {
+    const Particle &p = particles[k];
+    double dx = min_image_x(p.r[0] - well_x), dy = p.r[1] - well_y;
+    if(p.r[2] >= well_top || dx * dx + dy * dy >= r2) {
+      k++;
+      continue;
+    }
+    n_produced[p.phase]++;
+    vol_produced[p.phase] += p.mass / p.rho0;
+    if(k != N - 1) particles[k] = std::move(particles[N - 1]);
+    particles.pop_back();
+    N--;
+  }
+}
+
+//one row of production.csv per frame
+void write_production(ofstream &out, int ts) {
+  out << ts * dt << "," << n_produced[2] << "," << vol_produced[2] << ","
+      << n_produced[1] << "," << vol_produced[1] << "," << N << endl;
 }
 
 void write_frame(Particle *body, int count) {
@@ -1043,12 +1220,14 @@ void write_frame(Particle *body, int count) {
   name = convert.str();
 
   //body[] is in cell order (sort_by_cell); visit it in id order so every frame
-  //lists the particles in the same order
-  vector<int> at(N);
+  //lists the particles in the same order. Produced particles are missing, so
+  //a frame has N rows, fewer as the well produces.
+  vector<int> at(n_initial, -1);
   for(int k = 0; k < N; k++) at[body[k].id] = k;
   file.open(name.c_str());
-  for(int n = 0; n < N; n++) {
+  for(int n = 0; n < n_initial; n++) {
     int i = at[n];
+    if(i < 0) continue; //produced
     kinetic += body[i].kin_energy();
     rhosum += body[i].density / body[i].rho0;
     if(body[i].phase == 1) {
@@ -1063,22 +1242,36 @@ void write_frame(Particle *body, int count) {
   file << '\n';
   file.close();
   cout << count << "   KE=" << kinetic << "   rho/rho0=" << rhosum / N
-       << "   water_z=" << (n1 ? zsum1 / n1 : 0.0) << "   petroleum_z=" << (n2 ? zsum2 / n2 : 0.0) << endl;
+       << "   water_z=" << (n1 ? zsum1 / n1 : 0.0) << "   petroleum_z=" << (n2 ? zsum2 / n2 : 0.0);
+  if(use_well)
+    cout << "   produced=" << n_produced[2] << " petroleum (" << vol_produced[2] << " m^3, "
+         << 100.0 * vol_produced[2] / vol_petroleum << "%)";
+  cout << endl;
 }
 
 int main() {
   vector<Particle> particles(N);
   Particle *liquid = particles.data();
   Boundaries limit;
-  unsigned int phases = 1;
   int count = 0;
-  //cube places all N particles uniformly in the box, whose volume is exactly
-  //vol_total, so the run starts at rest density everywhere. file reads 000.data,
-  //a settled n_water+n_petroleum state (see InitialState).
-  initialize(liquid, limit, phases, InitialState::file); //file, cube or layered
+  //cube puts the particles on lattices at each phase's rest spacing, filling
+  //the box (and the pores of a rock bed) from the floor up, so the run starts at
+  //rest density everywhere. file reads 000.data, a settled n_water+n_petroleum
+  //state (see InitialState).
+  initialize(liquid, limit, InitialState::file); //file, cube or layered
   for(int i = 0; i < N; i++) particles[i].id = i;
   print_phases(liquid);
+  //production.csv: what the well has produced so far, one row per frame
+  ofstream production;
+  if(use_well) {
+    production.open("production.csv");
+    production << "time_s,petroleum_produced,petroleum_volume_m3,water_produced,water_volume_m3,particles_left" << endl;
+  }
   for(int ts = 0; ts < n_steps; ts++) {
+    if(N == 0) {
+      cout << "the well has produced every particle: stopping" << endl;
+      break;
+    }
     if(ts % sort_every == 0) {
       sort_by_cell(particles);
       liquid = particles.data(); //the storage moved
@@ -1092,9 +1285,14 @@ int main() {
     verlet(liquid, limit, dt, 1);
     forces(liquid, limit);
     verlet(liquid, limit, dt, 2);
+    if(use_well) {
+      produce(particles);
+      liquid = particles.data();
+    }
     if(ts % frame_every == 0) {
       count++;
       write_frame(liquid, count);
+      if(use_well) write_production(production, ts);
     }
   }
 }

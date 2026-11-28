@@ -26,7 +26,7 @@ import sys
 import numpy as np
 import pyvista as pv
 
-DIM = 0.63    # box half-width in x/y, matches plt.gnu
+DIM = 0.63    # box half-width in x/y; replaced by the box_dim line of rocks.txt when there is one
 ZTOP = 2 * DIM  # z ceiling: sph.cpp puts it at zheight = 2*dim
 
 
@@ -49,7 +49,9 @@ def find_rocks_file(part_dir, explicit):
 def load_rocks(path):
     """Read rocks.txt as written by setup_rocks() in sph.cpp. Returns
     (rocks, ramp_steps, steps_per_frame), rocks being a list of
-    (center, faces) with faces rows "nx ny nz d" relative to the centre."""
+    (center, faces) with faces rows "nx ny nz d" relative to the centre.
+    The box_dim and box_zheight lines set DIM and ZTOP."""
+    global DIM, ZTOP
     rocks, ramp, per_frame = [], 0, 1000
     with open(path) as f:
         for line in f:
@@ -60,6 +62,11 @@ def load_rocks(path):
                 ramp = int(w[1])
             elif w[0] == "steps_per_frame":
                 per_frame = int(w[1])
+            elif w[0] == "box_dim":
+                DIM = float(w[1])
+                ZTOP = 2 * DIM
+            elif w[0] == "box_zheight":
+                ZTOP = float(w[1])
             elif w[0] == "rock":
                 rocks.append((np.array([float(v) for v in w[1:4]]), []))
             else:
@@ -187,16 +194,16 @@ def main():
             # scalar_bar_args={"title": label, "color": "black"},
         )
 
-    if show_box:
-        # the simulation box, so the rocks have a frame of reference without the fluid
-        pl.add_mesh(pv.Box(bounds=(-DIM, DIM, -DIM, DIM, 0.0, ZTOP)).outline(), color="gray", line_width=1)
-
     rocks_path = None if args.no_rock else find_rocks_file(args.part_dir, args.rocks)
     rock = None
     if rocks_path:
         rock_list, rock_ramp, rock_per_frame = load_rocks(rocks_path)
         if rock_list:
             rock = True
+
+    if show_box:  # after load_rocks, which reads the box size
+        # the simulation box, so the rocks have a frame of reference without the fluid
+        pl.add_mesh(pv.Box(bounds=(-DIM, DIM, -DIM, DIM, 0.0, ZTOP)).outline(), color="gray", line_width=1)
     if args.no_fluid and rock is None:
         print(f"--no-fluid: no rocks to draw (no rocks.txt in {args.part_dir}, or it lists no rocks; "
               "use --rocks PATH)", file=sys.stderr)
