@@ -44,6 +44,7 @@ const double vol_water = 0.01; //m^3
 //Monaghan stiffness rule: cvel >= 10*Vmax; Vmax~6.8 m/s from the drop impact -> cvel>=68
 const double cvel_water = 80.0; //speed of sound of the fluid
 const double gamma_water = 7.0; //adiabatic constant
+//Viscosity in Pa s, scaled up from water's real 0.001 (see mu_petroleum).
 const double mu_water = 3.5; //viscosity
 const double buoyancy_water = 0.0;
 const double sigma_water = 0.0728; //surface tension constant
@@ -59,11 +60,22 @@ const double threshold_water = 6.768; //was 7.065 for poly6; see the note on ker
 //artificial 400 kg/m^3; at 870 the density contrast with water is only ~13%, so
 //the phases separate much more slowly than before.
 const double rho_petroleum = 870.0; // kg/m^3
-const int n_petroleum = 46750; //number of particles
-const double vol_petroleum = 2.10376; // m^3
+//59500 particles of 4.5e-5 m^3 each (the same particle size as the earlier
+//46750 in 2.10376 m^3) fill the pores of the rock bed, leaving ~1% free at
+//the top; 60000 no longer fit (fill_lattice runs out of room). Settled, the
+//petroleum packs at ~22800 particles per m^3 of pore, more than the 22200 per
+//m^3 of rest spacing, because the weight above presses it into the wall
+//force's standoff layer along the rock faces.
+const int n_petroleum = 59500; //number of particles
+const double vol_petroleum = 2.677512; // m^3
 const double cvel_petroleum = 80.0; // speed of sound of the fluid, matched to cvel_water for consistency
 const double gamma_petroleum = 7.0; // adiabatic constant
-//same scale as mu_water (3.5 <-> water's 1 mPa·s): medium crude is ~10 mPa·s
+//Same scale as mu_water (3.5 <-> water's 1 mPa s), so 10x water like a medium
+//crude (~10 mPa s). The scale-up is deliberate: the model's pores are ~0.1 m
+//wide, a thousand times a real reservoir's, and real crude in gaps that wide
+//would flow like a fast stream instead of seeping through rock. Flow in rock
+//is viscous-dominated (pore Reynolds number << 1, Darcy's law); at 35 Pa s,
+//nu = mu/rho ~ 0.04 m^2/s and the pore Reynolds number v*d/nu stays ~0.1.
 const double mu_petroleum = 35.0; // viscosity
 const double buoyancy_petroleum = 0.0; //see buoyancy_water
 const double sigma_petroleum = 0.027; // surface tension constant, N/m (crude: ~0.025-0.030)
@@ -182,7 +194,7 @@ const double vol_total = vol_water + vol_petroleum;
 //pores by the weight of the fluid above (gravity drainage). The open section
 //sits in the pores at the bottom centre of the bed, which is ~70% fluid there.
 //The radius is ~3 particle spacings, the least that resolves an opening.
-const bool use_well = true;
+const bool use_well = false; //off: the run models a resting piece of ground, not production
 const double well_x = 0.0, well_y = 0.0; //m, the well's axis
 const double well_radius = 0.10; //m
 const double well_top = 0.30; //m above the floor
@@ -227,15 +239,16 @@ const double h_petroleum_ref = smoothing_length(vol_petroleum, n_petroleum);
 const double h_max_ref = max(h_water_ref, h_petroleum_ref);
 //Box half-width. The box is (2*box_dim) x (2*box_dim) x (ceiling at 2*box_dim).
 //Without a rock bed the fluid fills its lower half. With RockMode::bed the bed
-//fills the whole box and the fluid fills its pores. The pores are made
-//bed_headroom larger than the fluid's own volume, because the wall force keeps
-//the particles about half a spacing off every rock face, and with this much
-//rock surface that layer takes ~20% of the pore volume. 0.28 is about the least at
-//which fill_lattice() fits all the particles into the pores; the rest stays
-//as a little free space at the top, so the ceiling never has to hold the
-//fluid's whole pressure, which its repulsion is not built for.
-const double bed_headroom = 0.28; //fraction of the fluid volume
-const double box_dim = (rock_mode == RockMode::bed) ? cbrt(vol_total * (1.0 + bed_headroom) / (8.0 * bed_porosity))
+//fills the whole box and the box is sized for bed_pore_volume of pore space,
+//independent of the fluid, so changing the amount of petroleum keeps the same
+//box and rocks. The value is the box of the first full bed, sized then as
+//(0.01 + 2.10376) m^3 of fluid plus 28% room, written so that box_dim (and so
+//every rock) comes out bit for bit as it did. Fill the pores with
+//~21800 particles per m^3 (see n_petroleum); keep a few percent free at the
+//top, so the ceiling never has to hold the fluid's whole pressure, which its
+//repulsion is not built for.
+const double bed_pore_volume_target = (0.01 + 2.10376) * (1.0 + 0.28); //m^3, ~2.70
+const double box_dim = (rock_mode == RockMode::bed) ? cbrt(bed_pore_volume_target / (8.0 * bed_porosity))
                                                     : cbrt(vol_total / 4.0);
 
 /******Boundary repulsion parameters******/
@@ -271,7 +284,8 @@ const double no_slip_beta_max = 1.5; //Morris et al. (1997)
 
 //c(d) for one phase: the drag on a particle at distance d from a face is
 //a = -c(d) v_tangential / density^2 (after the loop's division by density).
-//  c(d) = 2 mu n K(d),  n = rest number density (n_phase/vol_phase),
+//  c(d) = 2 mu rho0 K(d)  (each ghost has the particle's mass m, and there are
+//                          rho0/m of them per unit volume),
 //  K(d) = sum over the ghosts of beta |dW/dr| / r
 //       = 2 pi integral_d^h beta(z) W(z) dz,
 //using that the ghosts at normal distance z from the particle form a disc
@@ -280,7 +294,7 @@ const double no_slip_beta_max = 1.5; //Morris et al. (1997)
 struct NoSlipTable {
   double h = 0.0;
   vector<double> c; //at d = h*k/(size-1)
-  void build(double h_, double mu, double number_density) {
+  void build(double h_, double mu, double rho0) {
     h = h_;
     const int n_d = 256, n_z = 512; //table points, Simpson intervals
     c.assign(n_d, 0.0);
@@ -294,7 +308,7 @@ struct NoSlipTable {
         K += w * beta * kernel_cubic(h, z);
       }
       K *= 2.0 * M_PI * dz / 3.0;
-      c[k] = 2.0 * mu * number_density * K;
+      c[k] = 2.0 * mu * rho0 * K;
     }
   }
   double operator()(double d) const {
@@ -382,7 +396,7 @@ public:
   friend void write_frame(Particle *body, int count);
   friend void sort_by_cell(vector<Particle> &particles);
   friend void print_phases(Particle *body);
-  friend void fill_lattice(Particle *body, int first, int count, unsigned int ph);
+  friend void fill_lattice(Particle *body, int first, int count, unsigned int ph, double clear);
   friend void produce(vector<Particle> &particles);
 };
 
@@ -455,8 +469,8 @@ void Boundaries::set_boundaries(double dim, double zheight) {
 }
 
 //How the particles start (the argument of initialize() in main()):
-//  file    -> read the settled state in 000.data (at least n_water water and
-//             n_petroleum petroleum rows), plus the drop
+//  file    -> read the settled state in 000.data (n_water water rows, and up to
+//             n_petroleum petroleum rows, topped up in the free pores), plus the drop
 //  cube    -> water then petroleum on jittered lattices filling the box (and the
 //             pores of the rock bed) from the floor up
 //  layered -> petroleum at the bottom, water on top, at random positions
@@ -468,21 +482,23 @@ enum class InitialState {
 
 //Puts particles first .. first+count-1 in phase ph on a simple-cubic lattice at
 //that phase's rest spacing s, layer by layer from the floor up, so they fill
-//the pore space. It skips the sites in a rock or within s/2 of one (the
-//standoff the wall force keeps), and the sites closer than half a spacing of
-//each to a particle already placed (0 .. first-1), so a second phase fills
-//in around the first instead of starting above it.
+//the pore space. It skips the sites in a rock or within clear*s of one
+//(clear = 0.5: the standoff the wall force keeps), and the sites closer than
+//(clear + 0.5) spacings to a particle already placed (0 .. first-1; for two
+//phases, the mean of their spacings in place of s), so a second phase fills
+//in around the first instead of starting above it. A smaller clear packs
+//leftover gaps tighter, for topping up a settled state.
 //A lattice, not uniform random: random placement puts many pairs at
 //near-zero separation, where the pressure gradient is largest, and the run
 //starts by exploding. The lattice starts every particle at rest density; the
 //small jitter breaks the lattice symmetry so it does not behave like a crystal.
 //The top layer is partial, which is the free surface.
-void fill_lattice(Particle *body, int first, int count, unsigned int ph) {
+void fill_lattice(Particle *body, int first, int count, unsigned int ph, double clear) {
   if(count == 0) return; //phase not present
   //dim must match the box set by set_boundaries so particles are placed
   //inside the actual domain instead of outside its walls
   const double dim = box_dim;
-  const double s = cbrt((ph == 1 ? vol_water : vol_petroleum) / count); //count is the phase's particle count
+  const double s = cbrt(ph == 1 ? vol_water / max(n_water, 1) : vol_petroleum / max(n_petroleum, 1)); //the phase's rest spacing (max: no division warning)
   const double jit = 0.05 * s;
   const int nx = (int)(2.0 * dim / s);
   int i = first;
@@ -494,11 +510,11 @@ void fill_lattice(Particle *body, int first, int count, unsigned int ph) {
     for(int iy = 0; iy < nx && i < first + count; iy++)
       for(int ix = 0; ix < nx && i < first + count; ix++) {
         double p[3] = {-dim + (ix + 0.5) * s, -dim + (iy + 0.5) * s, z};
-        if(near_any_rock(p, 0.5 * s)) continue;
+        if(near_any_rock(p, clear * s)) continue;
         bool taken = false;
         for(int k = 0; k < first && !taken; k++) {
           double dx = min_image_x(p[0] - body[k].r[0]), dy = p[1] - body[k].r[1], dz = p[2] - body[k].r[2];
-          double gap = 0.5 * (s + cbrt(body[k].mass / body[k].rho0)); //half of each one's spacing
+          double gap = (clear + 0.5) * 0.5 * (s + cbrt(body[k].mass / body[k].rho0)); //the mean spacing, times clear + 0.5
           taken = dx * dx + dy * dy + dz * dz < gap * gap;
         }
         if(taken) continue;
@@ -520,8 +536,8 @@ void initial_cond(InitialState state, Particle *body) {
       exit(1);
     }
     //water at the bottom (it is the denser phase), petroleum above it
-    fill_lattice(body, 0, n_water, 1);
-    fill_lattice(body, n_water, n_petroleum, 2);
+    fill_lattice(body, 0, n_water, 1, 0.5);
+    fill_lattice(body, n_water, n_petroleum, 2, 0.5);
   }
 
   if(state == InitialState::layered) {
@@ -600,11 +616,21 @@ void initial_cond(InitialState state, Particle *body) {
     file.close();
     if(n_skipped > 0)
       cout << "000.data: skipped " << n_skipped << " rows beyond n_water/n_petroleum" << endl;
-    if(n_got[1] != n_water || n_got[2] != n_petroleum) {
-      cerr << "initial_cond: 000.data supplied " << n_got[1] << " water and " << n_got[2]
-           << " petroleum particles, expected " << n_water << " and " << n_petroleum
+    if(n_got[1] != n_water) {
+      cerr << "initial_cond: 000.data supplied " << n_got[1] << " water particles, expected " << n_water
            << " (columns must be x,y,z,vx,vy,vz,phase)" << endl;
       exit(1);
+    }
+    //Too few petroleum rows: top up with fill_lattice(), which puts the rest
+    //in the free pore space, clear of the rocks and of the particles already
+    //read (e.g. after raising n_petroleum to fill more of the pores). They
+    //start on a lattice, so run a settling pass and save a new 000.data.
+    if(n_got[2] < n_petroleum) {
+      cout << "000.data: " << n_got[2] << " petroleum rows for n_petroleum = " << n_petroleum
+           << "; placing the other " << n_petroleum - n_got[2] << " in the free pore space" << endl;
+      //tighter than a fresh fill: the free space left in a settled state is
+      //made of leftover gaps that a full-standoff lattice fits poorly
+      fill_lattice(body, n_water + n_got[2], n_petroleum - n_got[2], 2, 0.35);
     }
 
     //The drop: a symmetric cluster released above the pool, built from the
@@ -911,16 +937,21 @@ void forces(Particle *body, Boundaries &limit) {
         //Coefficient note: Morris carries (mu_i + mu_j), NOT the average
         //0.5*(mu_i + mu_j) the Mueller form used. That is not a doubling: the
         //Brookshaw Laplacian carries a compensating factor of 2, and for uniform
-        //mu both forms reduce to (mu/rho) grad^2 v. The effective viscosity of
-        //the run is unchanged.
+        //mu both forms reduce to (mu/rho) grad^2 v.
+        //The neighbour's mass m_j is part of the term:
+        //  a_i = sum_j m_j (mu_i + mu_j) / (rho_i rho_j) (r . grad W)/(r^2 + eta^2) v_ij
+        //(rho_i is divided out after the loop). It used to be missing, which
+        //made the viscosity 1/m_j times too strong: ~26x for petroleum and ~10x
+        //for water at their old particle masses, and not the same factor for
+        //the two phases.
         double visc_ij = (body[i].mu + body[neigh].mu) * normdr / (normdr * normdr + av_eps * hbar_ij * hbar_ij);
-        double visc = visc_ij / body[neigh].density;
+        double visc = body[neigh].mass * visc_ij / body[neigh].density;
         //dwi <= 0, so -visc*dwi >= 0 and the term drives v_i toward v_j: dissipative.
         ai0 += -visc * dwi * dv0;
         ai1 += -visc * dwi * dv1;
         ai2 += -visc * dwi * dv2;
 
-        double viscj = visc_ij / body[i].density;
+        double viscj = body[i].mass * visc_ij / body[i].density;
         sum[3 * neigh + 0] += viscj * dwj * dv0;
         sum[3 * neigh + 1] += viscj * dwj * dv1;
         sum[3 * neigh + 2] += viscj * dwj * dv2;
@@ -1097,8 +1128,8 @@ void initialize(Particle *body, Boundaries &limit, InitialState state) {
     zheight = drop_z + drop_radius_cells * s_drop + 4.0 * h_max_ref;
   }
   limit.set_boundaries(dim, zheight);
-  no_slip[1].build(h_water_ref, mu_water, n_water / vol_water);
-  no_slip[2].build(h_petroleum_ref, mu_petroleum, n_petroleum / vol_petroleum);
+  no_slip[1].build(h_water_ref, mu_water, rho_water);
+  no_slip[2].build(h_petroleum_ref, mu_petroleum, rho_petroleum);
   //the rocks act on particles up to the repulsion range, or a smoothing length for the drag
   double rock_range = rock_no_slip ? max(boundary_r0, h_max_ref) : boundary_r0;
   setup_rocks(dim, zheight, frame_every, rock_range); //after set_boundaries: needs box_Lx for the periodic distances
